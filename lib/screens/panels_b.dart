@@ -11,9 +11,16 @@ import 'panels_a.dart' show exportCsv;
 
 // ================================================================= Deliveries
 
-const deliveryHeadings = ['Delivery ID', 'Received', 'Courier', 'Weight', 'Status'];
+const deliveryHeadings = ['Delivery ID', 'Delivered', 'Weight', 'Retrieved', 'Status'];
 List<List<String>> deliveryRows(Store s) => [
-      for (final d in s.deliveries) [d.parcelId, dateTime(d.ts), d.courier, d.weight == null ? '—' : '${d.weight!.toStringAsFixed(2)} kg', d.status]
+      for (final d in s.deliveries)
+        [
+          d.parcelId,
+          dateTime(d.ts),
+          d.weight == null ? '—' : '${d.weight!.toStringAsFixed(2)} kg${d.weightSimulated ? ' (SIM)' : ''}',
+          d.retrievedAt == null ? '—' : dateTime(d.retrievedAt),
+          d.status,
+        ]
     ];
 
 class DeliveriesPanel extends StatelessWidget {
@@ -22,10 +29,10 @@ class DeliveriesPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = context.store;
     final rows = s.deliveries;
-    final inBox = rows.where((r) => r.status == 'In box').length;
+    final inBox = rows.where((r) => !r.retrieved).length;
     final weights = rows.map((r) => r.weight ?? 0).where((w) => w > 0).toList();
     final avg = weights.isEmpty ? null : weights.reduce((a, b) => a + b) / weights.length;
-    final done = rows.where((r) => r.status == 'Collected').length;
+    final done = rows.where((r) => r.retrieved).length;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       PageHeading('Parcel history', 'Deliveries', 'Every parcel received by PB-01, as reported by the device.', actions: [
         PButton('Export', icon: 'file', onTap: () => exportCsv(context, 'Deliveries', deliveryHeadings, deliveryRows(s))),
@@ -34,7 +41,7 @@ class DeliveriesPanel extends StatelessWidget {
         ('Total deliveries', '${rows.length}', 'All recorded parcels', null),
         ('Awaiting collection', '$inBox', 'Currently in the box', null),
         ('Average weight', avg == null ? '—' : avg.toStringAsFixed(2), 'From the load cell', ' kg'),
-        ('Collection rate', rows.isEmpty ? '—' : '${(done / rows.length * 100).round()}%', 'Collected vs. received', null),
+        ('Retrieval rate', rows.isEmpty ? '—' : '${(done / rows.length * 100).round()}%', 'Retrieved vs. delivered', null),
       ]),
       PTable(deliveryHeadings, deliveryRows(s),
           empty: 'No deliveries recorded yet. A row is added when the locker registers a parcel.'),

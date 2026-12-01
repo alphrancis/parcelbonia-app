@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'notifier.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -91,15 +94,29 @@ class LogRow {
   final String key;
   final int ts;
   final Map<String, Object?> values;
-  final String? event;
-  LogRow(this.key, this.ts, this.values, this.event);
+
+  /// Readable event ("Periodic log", "ESP online (192.168...)", ...).
+  final String event;
+  final String mode, source;
+  final bool periodic, boot, weightSimulated;
+  LogRow(this.key, this.ts, this.values, this.event,
+      {this.mode = '', this.source = '', this.periodic = false, this.boot = false, this.weightSimulated = false});
 }
 
 class SleepRow {
   final String key;
   final int start;
   final int? wake;
-  SleepRow(this.key, this.start, this.wake);
+  final int? duration;
+
+  /// Completed | Wake inferred | In progress | Not closed
+  final String status;
+
+  /// Who/what woke the box ("Keypad", "Dashboard", ...).
+  final String by;
+  final bool corrected;
+  SleepRow(this.key, this.start, this.wake,
+      {this.duration, this.status = 'Completed', this.by = '—', this.corrected = false});
 }
 
 class RfidCard {
@@ -118,9 +135,15 @@ class AccessRow {
 
 class Delivery {
   final int ts;
-  final String parcelId, courier, status;
+  final String parcelId;
   final double? weight;
-  Delivery(this.ts, this.parcelId, this.courier, this.weight, this.status);
+  final bool weightSimulated;
+  final int? retrievedAt;
+  final bool retrieved;
+  Delivery(this.ts, this.parcelId, this.weight, {this.weightSimulated = false, this.retrievedAt, this.retrieved = false});
+
+  /// Older rows used "In box" / "Collected".
+  String get status => retrieved ? 'Retrieved' : 'Delivered';
 }
 
 class Rec {
@@ -351,6 +374,7 @@ class Store extends ChangeNotifier {
       rfidInput = asMap(inputs['rfid']);
       keypadInput = asMap(inputs['keypad']);
       heartbeat = toMs(m['heartbeat']);
+      _checkLive();
     });
     on('$deviceRoot/power', (v) {
       final p = asMap(v);
@@ -394,52 +418,272 @@ class Store extends ChangeNotifier {
           )
       ]..sort((a, b) => a.addedAt.compareTo(b.addedAt));
     });
+    // Full history: the tables page through it 10 rows at a time and the
+    // runtime total needs every row.
     on('$deviceRoot/logs', (v) {
       logs = [
         for (final e in entries(v))
-          if (e.value is Map)
-            LogRow(e.key, toMs(asMap(e.value)['ts']), asMap(asMap(e.value)['sensors']),
-                asMap(e.value)['event'] == null ? null : '${asMap(e.value)['event']} ${asMap(e.value)['value'] ?? ''}'.trim())
+          if (e.value is Map) _logRow(e.key, asMap(e.value))
       ]..sort((a, b) => b.ts.compareTo(a.ts));
-    }, limit: 60);
+      _rebuildSleep();
+    });
     on('$deviceRoot/sleepLog', (v) {
-      sleepLog = [
+      _rawSleep = [
         for (final e in entries(v))
-          if (e.value is Map)
-            SleepRow(e.key, toMs(asMap(e.value)['start']),
-                toMs(asMap(e.value)['wake'] ?? asMap(e.value)['end']) == 0 ? null : toMs(asMap(e.value)['wake'] ?? asMap(e.value)['end']))
-      ]..sort((a, b) => b.start.compareTo(a.start));
-    }, limit: 30);
+          if (e.value is Map) MapEntry(e.key, asMap(e.value))
+      ]..sort((a, b) => toMs(b.value['start']).compareTo(toMs(a.value['start'])));
+      _rebuildSleep();
+    });
     on('$deviceRoot/access', (v) {
+      _checkAccess(v);
       access = [
         for (final e in entries(v))
           if (e.value is Map) _accessRow(asMap(e.value))
       ]..sort((a, b) => b.ts.compareTo(a.ts));
-    }, limit: 50);
+      _rebuildSleep();
+    });
     on('$deviceRoot/deliveries', (v) {
+      _checkDeliveries(v);
       deliveries = [
         for (final e in entries(v))
-          if (e.value is Map)
-            Delivery(
-              toMs(asMap(e.value)['ts']),
-              '${asMap(e.value)['parcelId'] ?? '#${e.key.substring(e.key.length > 6 ? e.key.length - 6 : 0)}'}',
-              '${asMap(e.value)['courier'] ?? 'Unknown'}',
-              num.tryParse('${asMap(e.value)['weight']}')?.toDouble(),
-              '${asMap(e.value)['status'] ?? 'In box'}',
-            )
+          if (e.value is Map) _delivery(e.key, asMap(e.value))
       ]..sort((a, b) => b.ts.compareTo(a.ts));
     }, limit: 50);
+  }
+
+  // ---- local notifications
+  // The first snapshot of each list is the baseline: only rows/changes that
+  // arrive after it raise a notification, so opening the app is silent.
+
+  Set<String>? _seenAccess;
+  Map<String, bool>? _seenDeliveries; // key -> retrieved
+  bool? _fansWereOn;
+  bool _fanAlerted = false;
+  bool _batteryWarned = false;
+  static const batteryAlertAt = 25.0, batteryResetAt = 30.0;
+
+  bool get _notifyDeliveries => notifications.isNotEmpty && notifications[0];
+  bool get _notifySecurity => notifications.length > 1 && notifications[1];
+
+  void _checkAccess(Object? v) {
+    final rows = {for (final e in entries(v)) if (e.value is Map) e.key: asMap(e.value)};
+    final seen = _seenAccess;
+    _seenAccess = rows.keys.toSet();
+    if (seen == null) return;
+    for (final e in rows.entries) {
+      if (seen.contains(e.key)) continue;
+      final r = _accessRow(e.value);
+      final keypad = r.method.toLowerCase().startsWith('keypad');
+      if (r.result == 'Denied') {
+        if (_notifySecurity) {
+          Notifier.show('Access denied', '${r.method} attempt was refused at ${dateTime(r.ts)}.');
+        }
+      } else if (keypad) {
+        if (_notifySecurity) Notifier.show('Box opened with keypad', '${r.event} · ${dateTime(r.ts)}');
+      }
+    }
+  }
+
+  void _checkDeliveries(Object? v) {
+    final rows = {for (final e in entries(v)) if (e.value is Map) e.key: _delivery(e.key, asMap(e.value))};
+    final seen = _seenDeliveries;
+    _seenDeliveries = {for (final e in rows.entries) e.key: e.value.retrieved};
+    if (seen == null || !_notifyDeliveries) return;
+    for (final e in rows.entries) {
+      final d = e.value;
+      final w = d.weight == null ? '' : ' · ${d.weight!.toStringAsFixed(2)} kg';
+      if (!seen.containsKey(e.key)) {
+        Notifier.show(d.retrieved ? 'Parcel retrieved' : 'Parcel received',
+            d.retrieved ? 'Parcel ${d.parcelId} was taken out of the box.' : 'Parcel ${d.parcelId} is in the box$w.');
+      } else if (d.retrieved && seen[e.key] == false) {
+        Notifier.show('Parcel retrieved', 'Parcel ${d.parcelId} was taken out of the box.');
+      }
+    }
+  }
+
+  void _checkLive() {
+    final on = relays['fans'] ?? false;
+    final temp = num.tryParse('${live['temperature']?.value}')?.toDouble();
+    final hot = temp != null && temp >= fanThreshold;
+    // Alert once per heat event: when the hub hits the threshold or the fans
+    // switch on. Re-arm after it cools to the turn-off point with fans off.
+    if (!_fanAlerted && (hot || (_fansWereOn == false && on))) {
+      _fanAlerted = true;
+      Notifier.show('High temperature: fans on',
+          'Hub temperature ${temp == null ? 'reached the threshold' : 'is ${temp.toStringAsFixed(1)} °C'} (turns on at ${fanThreshold.toStringAsFixed(1)} °C). Cooling fans are running.');
+    } else if (_fanAlerted && !on && (temp == null || temp <= fanThreshold - fanHysteresis)) {
+      _fanAlerted = false;
+    }
+    _fansWereOn = on;
+
+    final bat = num.tryParse('${live['battery']?.value}')?.toDouble();
+    if (bat == null || bat <= 0) return; // 0 = not read yet
+    if (!_batteryWarned && bat < batteryAlertAt) {
+      _batteryWarned = true;
+      Notifier.show('Battery low', 'Parcel box battery is at ${bat.round()}%. Charge or swap the pack soon.');
+    } else if (bat >= batteryResetAt) {
+      _batteryWarned = false;
+    }
+  }
+
+  Delivery _delivery(String key, Map<String, dynamic> r) {
+    final st = '${r['status'] ?? ''}';
+    final ret = toMs(r['retrievedAt'] ?? r['collectedAt']);
+    return Delivery(
+      toMs(r['ts']),
+      '${r['parcelId'] ?? '#${key.substring(key.length > 6 ? key.length - 6 : 0)}'}',
+      num.tryParse('${r['weight']}')?.toDouble(),
+      weightSimulated: r['weightSimulated'] == true,
+      retrievedAt: ret == 0 ? null : ret,
+      retrieved: st == 'Retrieved' || st == 'Collected',
+    );
+  }
+
+  // ---- log normalisation (mirrors the website's data/log-normalize.js)
+
+  static final _legacyEvents = <String, String Function(String?)>{
+    'ESP_ONLINE': (v) => 'ESP online${v != null ? ' ($v)' : ''}',
+    'WIFI_CONNECTED': (v) => 'Wi-Fi connected${v != null ? ' to $v' : ''}',
+    'WEB_MODE': (v) => 'Mode set from web${v != null ? ': $v' : ''}',
+    'MODE': (v) => 'Mode: ${v ?? '—'}',
+    'MASTER_BOOT': (_) => 'Master started',
+  };
+
+  static String _pretty(String code) {
+    final t = code.toLowerCase().replaceAll('_', ' ');
+    return t.isEmpty ? t : t[0].toUpperCase() + t.substring(1);
+  }
+
+  LogRow _logRow(String key, Map<String, dynamic> r) {
+    final sensorsMap = <String, Object?>{...asMap(r['sensors'])};
+    if (r['temperature'] != null && sensorsMap['temperature'] == null) sensorsMap['temperature'] = r['temperature'];
+    final has = sensorsMap.isNotEmpty;
+    final raw = r['event'] == null ? null : '${r['event']}';
+    final value = r['value'] == null ? null : '${r['value']}';
+    var event = raw;
+    if (!has && raw != null && _legacyEvents.containsKey(raw)) {
+      event = _legacyEvents[raw]!(value);
+    } else if (!has && raw != null) {
+      event = '${_pretty(raw)}${value != null ? ': $value' : ''}';
+    }
+    event ??= r['source'] == 'dashboard' || r['source'] == 'mobile-app' ? 'Manual log' : 'Periodic log';
+    // Event rows sent before the slave answered carry all-zero readings.
+    final unread = has &&
+        num.tryParse('${sensorsMap['temperature']}') == 0 &&
+        num.tryParse('${sensorsMap['battery']}') == 0;
+    return LogRow(key, toMs(r['ts']), has && !unread ? sensorsMap : {}, event,
+        mode: '${r['mode'] ?? ''}',
+        source: '${r['source'] ?? ''}',
+        periodic: RegExp(r'^periodic', caseSensitive: false).hasMatch(event),
+        boot: raw == 'MASTER_BOOT' || raw == 'Master started',
+        weightSimulated: r['weightSimulated'] == true);
+  }
+
+  List<MapEntry<String, Map<String, dynamic>>> _rawSleep = [];
+
+  /// Timestamps proving the Arduino was awake (boots, its own event rows, access events).
+  List<int> _deviceActivity() {
+    bool awakeEvent(LogRow r) =>
+        r.source == 'event' && r.mode != 'SLEEP' && !r.event.toLowerCase().contains('sleep') && r.values.isNotEmpty;
+    return [
+      for (final r in logs)
+        if (r.boot || awakeEvent(r)) r.ts,
+      for (final a in access)
+        if (!a.event.toLowerCase().contains('sleep')) a.ts,
+    ].where((t) => t > 0).toList()
+      ..sort();
+  }
+
+  /// Sleep periods are checked against device activity: a period "closed"
+  /// days later is corrected to the first time the box was seen awake.
+  void _rebuildSleep() {
+    const grace = 60000;
+    final activity = _deviceActivity();
+    int? firstAfter(int t) {
+      var lo = 0, hi = activity.length;
+      while (lo < hi) {
+        final mid = (lo + hi) >> 1;
+        if (activity[mid] <= t) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo < activity.length ? activity[lo] : null;
+    }
+
+    final rows = _rawSleep;
+    final out = <SleepRow>[];
+    for (var i = 0; i < rows.length; i++) {
+      final r = rows[i].value;
+      final start = toMs(r['start']);
+      final w = toMs(r['wake'] ?? r['end']);
+      int? wake = w == 0 ? null : w;
+      var corrected = false;
+      final nextStart = i > 0 ? toMs(rows[i - 1].value['start']) : null;
+      final after = firstAfter(start + grace);
+      int? seen;
+      for (final t in [after, nextStart]) {
+        if (t != null && t > 0 && (seen == null || t < seen)) seen = t;
+      }
+      if (seen != null && (wake == null || seen < wake) && (wake != null || i > 0)) {
+        wake = seen;
+        corrected = true;
+      }
+      final open = wake == null;
+      final stored = num.tryParse('${r['duration']}')?.toInt();
+      out.add(SleepRow(rows[i].key, start, wake,
+          duration: wake == null ? null : (corrected ? wake - start : (stored ?? wake - start)),
+          corrected: corrected,
+          status: corrected ? 'Wake inferred' : !open ? 'Completed' : i == 0 ? 'In progress' : 'Not closed',
+          by: _pretty('${r['wokeBy'] ?? r['reason'] ?? r['source'] ?? '—'}')));
+    }
+    sleepLog = out;
+  }
+
+  /// Runtime = time covered by consecutive log rows, minus sleep periods.
+  ({int total, int sessions, int longest, int first, int last}) runtimeStats() {
+    final asleep = [for (final s in sleepLog) if (s.wake != null) (s.start, s.wake!)];
+    bool inSleep(int t) => asleep.any((p) => t > p.$1 && t < p.$2);
+    final ts = {
+      for (final r in logs)
+        if (r.mode != 'SLEEP' && r.ts > 0 && !inSleep(r.ts)) r.ts
+    }.toList()
+      ..sort();
+    final maxGap = math.max(20 * 60000, logIntervalMs * 7);
+    var total = 0, sessions = ts.isEmpty ? 0 : 1, longest = 0, run = 0;
+    for (var i = 1; i < ts.length; i++) {
+      final gap = ts[i] - ts[i - 1];
+      final slept = asleep.any((p) => p.$1 < ts[i] && p.$2 > ts[i - 1]);
+      if (gap <= maxGap && !slept) {
+        total += gap;
+        run += gap;
+      } else {
+        sessions++;
+        run = 0;
+      }
+      longest = math.max(longest, run);
+    }
+    return (
+      total: total,
+      sessions: sessions,
+      longest: longest,
+      first: ts.isEmpty ? 0 : ts.first,
+      last: ts.isEmpty ? 0 : ts.last
+    );
   }
 
   /// The website writes {event, person, method, result}; the ESP writes
   /// {uid, name, method, granted}. Accept both.
   AccessRow _accessRow(Map<String, dynamic> r) {
     final granted = r['result'] != null ? r['result'] != 'Denied' : r['granted'] != false;
-    final uid = '${r['uid'] ?? ''}';
+    final uid = '${r['uid'] ?? RegExp(r'card ([0-9A-F]{6,})', caseSensitive: false).firstMatch('${r['event'] ?? ''}')?.group(1) ?? ''}';
+    final named = r['person'] ?? r['name'];
+    final person = named != null && named != 'Unknown' ? '$named' : uid.isNotEmpty ? 'Unknown ($uid)' : '${named ?? '—'}';
     return AccessRow(
       toMs(r['ts']),
       '${r['event'] ?? (granted ? 'Owner retrieval' : 'Access attempt')}',
-      '${r['person'] ?? r['name'] ?? 'Unknown'}',
+      person,
       '${r['method'] ?? 'RFID'}${r['method'] == 'RFID' && uid.length >= 4 ? ' ···${uid.substring(uid.length - 4).toUpperCase()}' : ''}',
       '${r['result'] ?? (granted ? 'Granted' : 'Denied')}',
     );
@@ -549,17 +793,19 @@ class Store extends ChangeNotifier {
         }
       });
 
-  Future<String?> logNow() => _try(() => db.push('$deviceRoot/logs', {
-        'ts': nowMs,
-        'sensors': {for (final s in sensors) s.id: live[s.id]?.value},
-        'source': 'mobile-app',
-      }));
+  /// Data-log rows are written only by the ESP (RTC time). "Log now" asks the
+  /// box for a fresh reading of every sensor instead of writing a row itself.
+  Future<String?> logNow() => _try(() => _command('read-sensor', 'all'));
 
   /// The ESP turns both fans on at the threshold and off at threshold − hysteresis.
-  Future<String?> setFanThreshold(double celsius) => _try(() async {
+  /// [offAt] defaults to the current off point (threshold − hysteresis).
+  Future<String?> setFanThreshold(double celsius, [double? offAt]) => _try(() async {
         final t = (celsius * 2).round() / 2;
-        await db.merge('$deviceRoot/config/fan', {'thresholdC': t, 'hysteresisC': fanHysteresis, 'updatedAt': nowMs});
+        final off = ((offAt ?? (fanThreshold - fanHysteresis)) * 2).round() / 2;
+        final h = t - off < .5 ? .5 : t - off;
+        await db.merge('$deviceRoot/config/fan', {'thresholdC': t, 'hysteresisC': h, 'updatedAt': nowMs});
         fanThreshold = t;
+        fanHysteresis = h;
         notifyListeners();
       });
 

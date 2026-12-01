@@ -291,7 +291,9 @@ class _FanTileState extends State<FanTile> with SingleTickerProviderStateMixin {
   }
 }
 
-/// Slider + steppers for the automatic fan threshold.
+/// Two sliders for the automatic fan: "turn on at" and "turn off at".
+/// Values come from config/fan in the database (thresholdC, and
+/// thresholdC − hysteresisC) and are written back with the Save button.
 class ThresholdEditor extends StatefulWidget {
   const ThresholdEditor({super.key});
   @override
@@ -299,93 +301,106 @@ class ThresholdEditor extends StatefulWidget {
 }
 
 class _ThresholdEditorState extends State<ThresholdEditor> {
-  double? _draft;
+  double? _on, _off;
   bool _saving = false;
+
+  static double _snap(double v) => ((v * 2).round() / 2).clamp(fanThresholdMin, fanThresholdMax).toDouble();
 
   @override
   Widget build(BuildContext context) {
     final s = context.store;
     final pb = context.pb;
-    final value = (_draft ?? s.fanThreshold).clamp(fanThresholdMin, fanThresholdMax);
-    final dirty = _draft != null && _draft != s.fanThreshold;
+    // DB values; drafts override them only until saved or reset.
+    final dbOn = _snap(s.fanThreshold);
+    final dbOff = _snap(s.fanThreshold - s.fanHysteresis);
+    final on = _on ?? dbOn;
+    final off = (_off ?? dbOff).clamp(fanThresholdMin, on - .5).toDouble();
+    final dirty = on != dbOn || off != dbOff;
 
-    void set(double v) {
-      final next = ((v * 2).round() / 2).clamp(fanThresholdMin, fanThresholdMax);
-      if (next != value) HapticFeedback.selectionClick();
-      setState(() => _draft = next);
+    void setOn(double v) {
+      final n = _snap(v);
+      if (n == on) return;
+      HapticFeedback.selectionClick();
+      setState(() {
+        _on = n;
+        // keep off strictly below on
+        if (off >= n) _off = n - .5;
+      });
     }
 
-    Widget stepper(String icon, double delta, String tip) => Tooltip(
-      message: tip,
-      child: Glass(
-        radius: 20,
-        blur: 16,
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: () => set(value + delta),
-            child: SizedBox(
-              width: 40,
-              height: 40,
-              child: Center(child: PIcon(icon, size: 16, color: pb.text)),
+    void setOff(double v) {
+      final n = _snap(v).clamp(fanThresholdMin, on - .5).toDouble();
+      if (n == off) return;
+      HapticFeedback.selectionClick();
+      setState(() => _off = n);
+    }
+
+    Widget stepper(String icon, VoidCallback onTap, String tip) => Tooltip(
+          message: tip,
+          child: Glass(
+            radius: 18,
+            blur: 16,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: onTap,
+                child: SizedBox(width: 36, height: 36, child: Center(child: PIcon(icon, size: 14, color: pb.text))),
+              ),
             ),
           ),
-        ),
-      ),
-    );
+        );
+
+    Widget row(String label, double value, ValueChanged<double> set, Color color) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(child: Text(label, style: body(12.5, weight: FontWeight.w600))),
+                stepper('minus', () => set(value - .5), 'Lower by 0.5 °C'),
+                SizedBox(
+                  width: 84,
+                  child: Center(
+                    child: Text.rich(TextSpan(children: [
+                      TextSpan(text: value.toStringAsFixed(1), style: display(22, spacing: -.04)),
+                      TextSpan(text: ' °C', style: body(12, color: pb.muted, weight: FontWeight.w500)),
+                    ])),
+                  ),
+                ),
+                stepper('plus', () => set(value + .5), 'Raise by 0.5 °C'),
+              ],
+            ),
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 6,
+                activeTrackColor: color,
+                inactiveTrackColor: PB.tint(pb.text, .1),
+                thumbColor: Colors.white,
+                overlayColor: PB.tint(color, .12),
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 11, elevation: 3),
+                trackShape: const RoundedRectSliderTrackShape(),
+              ),
+              child: Slider(
+                value: value,
+                min: fanThresholdMin,
+                max: fanThresholdMax,
+                divisions: ((fanThresholdMax - fanThresholdMin) * 2).round(),
+                onChanged: set,
+              ),
+            ),
+          ],
+        );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('Automatic fan threshold', style: body(13, weight: FontWeight.w600)),
+        Text('Automatic fan', style: body(13, weight: FontWeight.w600)),
         const SizedBox(height: 4),
-        Muted(
-          'Both fans switch on when the hub reaches this temperature and off once it drops '
-          '${s.fanHysteresis.toStringAsFixed(0)} °C below it.',
-          size: 11,
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            stepper('minus', -.5, 'Lower by 0.5 °C'),
-            Expanded(
-              child: Center(
-                child: Text.rich(
-                  TextSpan(
-                    children: [
-                      TextSpan(text: value.toStringAsFixed(1), style: display(28, spacing: -.04)),
-                      TextSpan(
-                        text: ' °C',
-                        style: body(13, color: pb.muted, weight: FontWeight.w500),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            stepper('plus', .5, 'Raise by 0.5 °C'),
-          ],
-        ),
-        const SizedBox(height: 8),
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 6,
-            activeTrackColor: pb.accent,
-            inactiveTrackColor: PB.tint(pb.text, .1),
-            thumbColor: Colors.white,
-            overlayColor: PB.tint(pb.accent, .12),
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 12, elevation: 3),
-            trackShape: const RoundedRectSliderTrackShape(),
-          ),
-          child: Slider(
-            value: value,
-            min: fanThresholdMin,
-            max: fanThresholdMax,
-            divisions: ((fanThresholdMax - fanThresholdMin) * 2).round(),
-            onChanged: set,
-          ),
-        ),
+        const Muted('Both fans switch on at the first temperature and off once the hub cools to the second.', size: 11),
+        const SizedBox(height: 14),
+        row('Fan turn on at', on, setOn, pb.accent),
+        const SizedBox(height: 6),
+        row('Fan turn off at', off, setOff, PB.tint(pb.accent, .55)),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(
@@ -400,17 +415,13 @@ class _ThresholdEditorState extends State<ThresholdEditor> {
         Row(
           children: [
             Expanded(
-              child: PButton(
-                'Reset',
-                onTap: dirty ? () => setState(() => _draft = null) : null,
-                expand: true,
-                height: 44,
-              ),
+              child: PButton('Reset',
+                  onTap: dirty ? () => setState(() => _on = _off = null) : null, expand: true, height: 44),
             ),
             const SizedBox(width: 12),
             Expanded(
               child: PButton(
-                _saving ? 'Saving…' : 'Save threshold',
+                _saving ? 'Saving…' : 'Save',
                 primary: true,
                 expand: true,
                 height: 44,
@@ -418,14 +429,15 @@ class _ThresholdEditorState extends State<ThresholdEditor> {
                     ? null
                     : () async {
                         setState(() => _saving = true);
-                        final err = await s.setFanThreshold(value);
+                        final err = await s.setFanThreshold(on, off);
                         if (!mounted) return;
                         setState(() {
                           _saving = false;
-                          if (err == null || err == kQueued) _draft = null;
+                          if (err == null || err == kQueued) _on = _off = null;
                         });
                         if (context.mounted) {
-                          toast(context, err ?? 'Fans will now start at ${value.toStringAsFixed(1)} °C.');
+                          toast(context,
+                              err ?? 'Fans on at ${on.toStringAsFixed(1)} °C, off at ${off.toStringAsFixed(1)} °C.');
                         }
                       },
               ),

@@ -1035,17 +1035,32 @@ class SummaryStrip extends StatelessWidget {
 }
 
 /// `.table-card` / `.data-table` — scrolls sideways on phones like the website.
-class PTable extends StatelessWidget {
+/// Long tables are split into pages of [pageSize] rows with numbered buttons
+/// underneath (like the website's pager). The page survives live updates.
+class PTable extends StatefulWidget {
   final List<String> headings;
   final List<List<String>> rows;
   final String empty;
   final bool accessDots;
   final bool statusLast;
+  final int pageSize;
   const PTable(this.headings, this.rows,
-      {super.key, required this.empty, this.accessDots = false, this.statusLast = true});
+      {super.key, required this.empty, this.accessDots = false, this.statusLast = true, this.pageSize = 10});
+
+  @override
+  State<PTable> createState() => _PTableState();
+}
+
+class _PTableState extends State<PTable> {
+  int page = 1;
 
   @override
   Widget build(BuildContext context) {
+    final headings = widget.headings, empty = widget.empty;
+    final accessDots = widget.accessDots, statusLast = widget.statusLast;
+    final totalPages = (widget.rows.length / widget.pageSize).ceil().clamp(1, 1 << 30);
+    if (page > totalPages) page = totalPages;
+    final rows = widget.rows.skip((page - 1) * widget.pageSize).take(widget.pageSize).toList();
     final pb = context.pb;
     if (rows.isEmpty) {
       return PCard(
@@ -1058,7 +1073,7 @@ class PTable extends StatelessWidget {
       final last = statusLast && col == row.length - 1;
       if (last) {
         final denied = text == 'Denied';
-        final inBox = text == 'In box' || text == 'In progress';
+        final inBox = text == 'In box' || text == 'Delivered' || text == 'In progress';
         final c = denied ? pb.danger : (inBox ? pb.accent : pb.muted);
         return Align(
           alignment: Alignment.centerLeft,
@@ -1096,7 +1111,7 @@ class PTable extends StatelessWidget {
     return LayoutBuilder(builder: (context, c) {
       // Columns stretch to fill wide screens; phones scroll sideways.
       colW = ((c.maxWidth - 40) / headings.length).clamp(120.0, 260.0);
-      return Glass(
+      final table = Glass(
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1124,7 +1139,74 @@ class PTable extends StatelessWidget {
         ]),
       ),
     );
+      if (totalPages <= 1) return table;
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        table,
+        const SizedBox(height: 10),
+        _Pager(page: page, total: totalPages, onPage: (p) => setState(() => page = p)),
+      ]);
     });
+  }
+}
+
+class _Pager extends StatelessWidget {
+  final int page, total;
+  final ValueChanged<int> onPage;
+  const _Pager({required this.page, required this.total, required this.onPage});
+
+  /// 1 … 4 5 6 … 12 window so many pages never overflow the row.
+  List<int?> _numbers() {
+    if (total <= 7) return [for (var i = 1; i <= total; i++) i];
+    final nums = {1, total, page - 1, page, page + 1}.where((n) => n >= 1 && n <= total).toList()..sort();
+    final out = <int?>[];
+    for (var i = 0; i < nums.length; i++) {
+      if (i > 0 && nums[i] - nums[i - 1] > 1) out.add(null);
+      out.add(nums[i]);
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pb = context.pb;
+    Widget btn(String label, int target, {bool active = false}) {
+      final enabled = target >= 1 && target <= total && target != page;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3),
+        child: GestureDetector(
+          onTap: enabled ? () => onPage(target) : null,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 32),
+            height: 32,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              color: active ? pb.accentDim : PB.tint(pb.text, .04),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: active ? pb.accent : pb.line),
+            ),
+            child: Text(label,
+                style: body(11.5,
+                    color: active ? pb.accent : (enabled ? pb.text : pb.muted),
+                    weight: active ? FontWeight.w600 : FontWeight.w500)),
+          ),
+        ),
+      );
+    }
+
+    return Center(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          btn('‹', page - 1),
+          for (final n in _numbers())
+            n == null
+                ? const Padding(padding: EdgeInsets.symmetric(horizontal: 4), child: Muted('…', size: 11))
+                : btn('$n', n, active: n == page),
+          btn('›', page + 1),
+        ]),
+      ),
+    );
   }
 }
 

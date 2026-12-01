@@ -74,12 +74,12 @@ void _fill(Store s) {
   s.rfidInput = {'uid': '04A1B2A3F2', 'name': 'Rene’s card with a long name', 'ts': t};
   s.keypadInput = {'key': '#', 'result': 'Denied', 'ts': t};
   s.lcdMessage = 'Welcome home';
-  s.logs = [for (var i = 0; i < 8; i++) LogRow('k$i', t - i * 180000, {'presence': 1, 'weight': 1.3, 'door': 0, 'battery': 90}, null)];
-  s.sleepLog = [SleepRow('a', t - 9000000, t - 5000000), SleepRow('b', t - 1000, null)];
+  s.logs = [for (var i = 0; i < 8; i++) LogRow('k$i', t - i * 180000, {'presence': 1, 'weight': 1.3, 'door': 0, 'battery': 90}, 'Periodic log', mode: 'AUTO', periodic: true)];
+  s.sleepLog = [SleepRow('a', t - 9000000, t - 5000000), SleepRow('b', t - 1000, null, status: 'In progress')];
   s.cards = [
     RfidCard('04A1B2A3F2', 'Rene’s card', 'Rene · Owner', 'green-card', true, t),
     RfidCard('04C9D07B21', 'Maya’s card', 'Maya Perez · Family', null, false, t),
   ];
   s.access = [AccessRow(t, 'Owner retrieval', 'Rene', 'RFID ···A3F2', 'Granted'), AccessRow(t, 'Keypad attempt', 'Unknown', 'Keypad', 'Denied')];
-  s.deliveries = [Delivery(t, '#PB-1047', 'Rider #4821', 1.31, 'In box'), Delivery(t, '#PB-1046', 'J&T Express', null, 'Collected')];
+  s.deliveries = [Delivery(t, '001', 1.31), Delivery(t, '002', null, retrievedAt: t, retrieved: true)];
 }

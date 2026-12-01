@@ -294,8 +294,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
 
     final notifs = _Section('Notifications', rows: [
       for (final (i, (n, d)) in [
-        ('Delivery received', 'Alert when the IR sensor detects a parcel'),
-        ('Security alerts', 'Failed keypad codes and reed-switch tampering'),
+        ('Delivery received', 'Alert when a parcel arrives or is retrieved'),
+        ('Security alerts', 'Keypad openings and denied access attempts'),
         ('Weekly summary', 'Delivery activity every Monday'),
       ].indexed)
         _Row(n, d, PSwitch(value: s.notifications[i], onChanged: (_) => act(context, s.toggleNotification(i), 'Preference saved.')),

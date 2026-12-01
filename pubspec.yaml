@@ -38,6 +38,7 @@ dependencies:
   flutter_svg: ^2.2.3
   shared_preferences: ^2.5.3
   http: ^1.6.0
+  flutter_local_notifications: ^20.1.0
 
 dev_dependencies:
   flutter_test:

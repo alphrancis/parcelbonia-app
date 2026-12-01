@@ -47,8 +47,8 @@ class OverviewPanel extends StatelessWidget {
       const SensorTiles(),
       const SizedBox(height: 12),
       const DeviceChips(),
-      const LiveHead('Cooling', 'Components hub', note: 'Fans switch on automatically at the threshold set in Maintenance.'),
-      const ThermalCard(),
+      const LiveHead('Cooling', 'Components hub', note: 'Set when the fans turn on and off, then tap Save.'),
+      const ThermalCard(editable: true),
       gap14,
       SplitPane(
         firstFlex: 145,
@@ -111,8 +111,8 @@ class _AdviceCard extends StatelessWidget {
                   Text(dateTime(row.ts), style: body(12, weight: FontWeight.w600)),
                   const SizedBox(height: 4),
                   Muted(
-                      row.values.isEmpty && row.event != null
-                          ? row.event!
+                      row.values.isEmpty
+                          ? row.event
                           : sensors.take(3).map((x) => '${x.name}: ${x.format(row.values[x.id])}').join(' · '),
                       size: 10,
                       maxLines: 2),
@@ -494,20 +494,31 @@ class _MaintenancePanelState extends State<MaintenancePanel> {
 
 // ====================================================================== Sleep
 
-const sleepHeadings = ['Sleep started', 'Woke at', 'Total duration', 'Status'];
+const sleepHeadings = ['Sleep started', 'Woke at', 'Total duration', 'Woken by', 'Status'];
 List<List<String>> sleepRows(Store s) => [
       for (final r in s.sleepLog)
         [
           dateTime(r.start),
-          r.wake != null ? dateTime(r.wake) : 'Still asleep',
-          duration((r.wake ?? nowMs) - r.start),
-          r.wake != null ? 'Completed' : 'In progress',
+          r.wake != null ? dateTime(r.wake) : r.status == 'In progress' ? 'Still asleep' : 'No wake recorded',
+          r.wake != null
+              ? duration(r.duration ?? r.wake! - r.start)
+              : r.status == 'In progress'
+                  ? duration(nowMs - r.start)
+                  : '—',
+          r.by,
+          r.status,
         ]
     ];
 
-final logHeadings = ['Date & time', ...sensors.map((s) => s.name)];
+final logHeadings = ['Date & time', 'Event', 'Mode', ...sensors.map((s) => s.name)];
 List<List<String>> logRows(Store s) => [
-      for (final r in s.logs) [dateTime(r.ts), ...sensors.map((x) => x.format(r.values[x.id]))]
+      for (final r in s.logs)
+        [
+          dateTime(r.ts),
+          r.event,
+          r.mode.isEmpty ? '—' : r.mode,
+          ...sensors.map((x) => x.format(r.values[x.id]) + (x.id == 'weight' && r.weightSimulated ? ' (SIM)' : '')),
+        ]
     ];
 
 class SleepPanel extends StatelessWidget {
@@ -521,8 +532,9 @@ class SleepPanel extends StatelessWidget {
     final sc = pb.modeSleep;
 
     final closed = s.sleepLog.where((r) => r.wake != null).toList();
-    final total = closed.fold<int>(0, (a, r) => a + r.wake! - r.start);
-    final longest = closed.isEmpty ? null : closed.map((r) => r.wake! - r.start).reduce((a, b) => a > b ? a : b);
+    final total = closed.fold<int>(0, (a, r) => a + (r.duration ?? r.wake! - r.start));
+    final longest =
+        closed.isEmpty ? null : closed.map((r) => r.duration ?? r.wake! - r.start).reduce((a, b) => a > b ? a : b);
 
     final status = Row(children: [
       StateIcon(asleep ? 'moon' : 'sun', color: asleep ? sc : null, size: 40),
@@ -627,22 +639,36 @@ class DataLogsPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = context.store;
     final interval = logIntervals[s.logIntervalMs] ?? '3 minutes';
+    final run = s.runtimeStats();
+    final periodic = s.logs.where((r) => r.periodic).length;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       PageHeading('Recorded history', 'Data logs', 'Sensor readings saved to the database every $interval.', actions: [
         const DbNote(),
-        PButton('Log now', icon: 'refresh', onTap: () => act(context, s.logNow(), 'Reading logged.')),
+        PButton('Log now', icon: 'refresh', onTap: () => act(context, s.logNow(), 'Asked the box for a fresh reading.')),
         PButton('Export', icon: 'file', onTap: () => exportCsv(context, 'Data log', logHeadings, logRows(s))),
       ]),
       SummaryStrip([
-        ('Rows retained', '${s.logs.length}', 'Newest 60 from the database', null),
-        ('Log interval', interval.split(' ').first, 'Set in Settings → Logging', ' min'),
+        (
+          'Device runtime',
+          run.total == 0 ? '—' : duration(run.total),
+          run.sessions == 0
+              ? 'No rows yet'
+              : '${run.sessions} session${run.sessions == 1 ? '' : 's'} · longest ${duration(run.longest)}',
+          null
+        ),
+        ('Rows in database', '${s.logs.length}', '$periodic periodic · ${s.logs.length - periodic} events', null),
         (
           'Last entry',
           s.logs.isEmpty ? '—' : relative(s.logs.first.ts),
           s.logs.isEmpty ? 'Nothing logged yet' : dateTime(s.logs.first.ts),
           null
         ),
-        ('Sensors per row', '${sensors.length}', 'From the device config', null),
+        (
+          'Log interval',
+          interval.split(' ').first,
+          run.first == 0 ? 'Set in Settings → Logging' : '${dateTime(run.first)} → ${dateTime(run.last)}',
+          ' min'
+        ),
       ]),
       PTable(logHeadings, logRows(s),
           statusLast: false, empty: 'No readings logged yet. Rows appear at each log interval once the device is publishing.'),
